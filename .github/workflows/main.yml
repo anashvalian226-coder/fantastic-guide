@@ -1,0 +1,72 @@
+name: Cloud PC
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Duree de la session (minutes)"
+        default: "60"
+
+jobs:
+  cloudpc:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - name: Activer le bureau a distance
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 0
+          Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
+          net user runneradmin "$env:RDP_PASSWORD"
+          if ($LASTEXITCODE -ne 0) { throw "Mot de passe refuse (trop simple ?)" }
+          Restart-Service -Name TermService -Force
+
+      - name: Installer Tailscale
+        shell: pwsh
+        run: |
+          $msi = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi" -OutFile $msi
+          Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /quiet /norestart" -Wait
+          Start-Sleep -Seconds 10
+
+      - name: Connecter a Tailscale
+        shell: pwsh
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $ts up --authkey="$env:TS_AUTHKEY" --hostname="cloud-pc-$env:GITHUB_RUN_ID"
+          $ip = $null
+          for ($i = 0; $i -lt 12 -and -not $ip; $i++) {
+            $ip = (& $ts ip -4 2>$null | Select-Object -First 1)
+            if (-not $ip) { Start-Sleep -Seconds 5 }
+          }
+          if (-not $ip) { throw "Pas d'adresse Tailscale (cle invalide ou expiree ?)" }
+          "TS_IP=$ip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Session
+        shell: pwsh
+        env:
+          MINUTES: ${{ inputs.minutes }}
+        run: |
+          Write-Host "=============================="
+          Write-Host "Adresse : $env:TS_IP"
+          Write-Host "Utilisateur : runneradmin"
+          Write-Host "Mot de passe : celui du secret RDP_PASSWORD"
+          Write-Host "=============================="
+          $end = (Get-Date).AddMinutes([int]$env:MINUTES)
+          while ((Get-Date) -lt $end) {
+            $left = [math]::Ceiling(($end - (Get-Date)).TotalMinutes)
+            Write-Host "Temps restant : $left min"
+            Start-Sleep -Seconds 60
+          }
+
+      - name: Deconnecter
+        if: always()
+        shell: pwsh
+        run: |
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          if (Test-Path $ts) { & $ts logout }
